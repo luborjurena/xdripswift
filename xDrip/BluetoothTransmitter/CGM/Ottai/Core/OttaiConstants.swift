@@ -65,6 +65,7 @@ enum OttaiConstants {
     static let epCgmAuthVerify = "\(prefix)/cgmAuth/verify"
     static let epUnbind = "\(prefix)/deviceBind/unBindDevice"
     static let epGetBindDevice = "\(prefix)/deviceBind/getBindDevice"
+    static let epDeviceList = "\(prefix)/deviceBind/list"
 
     /// A fake China IP. The China server only answers requests that look like they come from China.
     static let cnForwardIp = "114.114.114.114"
@@ -188,13 +189,12 @@ enum OttaiConstants {
             ? sanitizeActiveExpireMs(cloudActiveExpireMs)
             : defaultActiveExpireMs
         var candidates: [Int64] = []
-        if cloudMs > extendedLifetimeMs { candidates.append(cloudMs) }
         var days = extendedLifetimeDays
         while days >= 15 {
             candidates.append(days * 24 * 3600 * 1000)
             days -= 1
         }
-        candidates.append(cloudMs)
+        candidates.append(min(cloudMs, extendedLifetimeMs))
         // remove doubles, keep the order
         var seen = Set<Int64>()
         return candidates.filter { seen.insert($0).inserted }
@@ -218,15 +218,19 @@ enum OttaiConstants {
 
     // MARK: - Warmup
 
+    static let defaultReadingIntervalMinutes = 1
+    static let defaultWarmupSeconds = 3600
+    static let defaultPreheatPeriodMs: Int64 = 3_600_000
+
     /// For this time after activation, readings are decoded but not used.
-    /// The official app waits 60 minutes. Real sensors settle in about 10 minutes,
-    /// so we use 10 minutes.
-    static let warmupSuppressMs: Int64 = 600_000
+    /// Never shorten the manufacturer's 60-minute warmup for an AID data source.
+    static let warmupSuppressMs: Int64 = defaultPreheatPeriodMs
 
     /// True if the sample is inside the warmup window. Pass 0 as the start to turn
     /// the check off.
-    static func isWithinWarmup(activationStartMs: Int64, sampleMs: Int64) -> Bool {
-        activationStartMs > 0 && sampleMs > 0 && sampleMs < activationStartMs + warmupSuppressMs
+    static func isWithinWarmup(activationStartMs: Int64, sampleMs: Int64, preheatPeriodMs: Int64 = defaultPreheatPeriodMs) -> Bool {
+        let period = max(warmupSuppressMs, preheatPeriodMs)
+        return activationStartMs > 0 && sampleMs > 0 && sampleMs - activationStartMs < period
     }
 
 }

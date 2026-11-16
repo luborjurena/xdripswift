@@ -35,9 +35,100 @@ enum OttaiSyaiClient {
     static var userId: String { claim("sub") ?? OttaiRegistry.loadUserId() }
 
     private static func claim(_ name: String) -> String? {
-        let token = [OttaiRegistry.loadAccessToken(), OttaiRegistry.loadRefreshToken()].first { !$0.isEmpty }
+        gate.lock(); defer { gate.unlock() }
+        if let context = preparationContext {
+            switch name {
+            case "app_name": return context.appName
+            case "device_id": return context.deviceId
+            case "sub": return context.expected.userId
+            default: break
+            }
+        }
+        let token = [sessionAccessToken, sessionRefreshToken].first { !$0.isEmpty }
         guard let value = token.flatMap({ jwtPayload($0)?[name] as? String }), !value.isEmpty else { return nil }
         return value
+    }
+
+    private final class PreparationContext {
+        let expected: OttaiAccountContext
+        let stillAuthorized: () -> Bool
+        let appName: String
+        let deviceId: String
+        var accessToken: String
+        var refreshToken: String
+
+        init(expected: OttaiAccountContext, stillAuthorized: @escaping () -> Bool,
+             appName: String, deviceId: String, accessToken: String, refreshToken: String) {
+            self.expected = expected
+            self.stillAuthorized = stillAuthorized
+            self.appName = appName
+            self.deviceId = deviceId
+            self.accessToken = accessToken
+            self.refreshToken = refreshToken
+        }
+    }
+
+    // Access only under the recursive session gate. The callback is installed only
+    // for the synchronous operation's lifetime, including all refreshes and retries.
+    private static var preparationContext: PreparationContext?
+    private static var sessionAccessToken: String { preparationContext?.accessToken ?? OttaiRegistry.loadAccessToken() }
+    private static var sessionRefreshToken: String { preparationContext?.refreshToken ?? OttaiRegistry.loadRefreshToken() }
+
+    static func withPreparationContext<T>(_ expected: OttaiAccountContext, stillAuthorized: () -> Bool,
+                                          operation: () -> T) -> T? {
+        gate.lock(); defer { gate.unlock() }
+        return withoutActuallyEscaping(stillAuthorized) { authorized in
+            guard expected.apiBase == base, !expected.userId.isEmpty,
+                  OttaiRegistry.isCurrent(expected), authorized() else {
+                return fail("Syai preparation account or sensor changed")
+            }
+            let access = sessionAccessToken, refresh = sessionRefreshToken
+            let identityToken = access.isEmpty ? refresh : access
+            let claims = jwtPayload(identityToken)
+            let customer = (claims?["sub"] as? String) ?? expected.userId
+            guard customer == expected.userId else { return fail("Syai preparation account does not match its token") }
+            let previous = preparationContext
+            preparationContext = PreparationContext(expected: expected, stillAuthorized: authorized,
+                appName: (claims?["app_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackAppName,
+                deviceId: (claims?["device_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? OttaiRegistry.loadOrCreateSyaiInstallDeviceId(),
+                accessToken: access, refreshToken: refresh)
+            defer { preparationContext = previous }
+            guard preparationIsAuthorized() else { return nil }
+            let result = operation()
+            guard preparationIsAuthorized() else { return nil }
+            return result
+        }
+    }
+
+    private static func preparationIsAuthorized() -> Bool {
+        guard let context = preparationContext else { return true }
+        guard OttaiRegistry.isCurrent(context.expected), context.stillAuthorized() else {
+            recordFailure(.init(text: "Syai preparation account or sensor changed"))
+            return false
+        }
+        return true
+    }
+
+    private static func saveRenewedSession(access: String, refresh: String, secret: String) -> Bool {
+        guard preparationIsAuthorized() else { return false }
+        if let context = preparationContext {
+            if let subject = jwtPayload(access)?["sub"] as? String, subject != context.expected.userId {
+                recordFailure(.init(text: "Syai refreshed token belongs to another account"))
+                return false
+            }
+            guard OttaiRegistry.commitRefreshedSyaiSession(context.expected, accessToken: access,
+                    refreshToken: refresh, glucoseSecretKey: secret) else {
+                recordFailure(.init(text: "Syai account changed before saving refreshed credentials"))
+                return false
+            }
+            context.accessToken = access
+            if !refresh.isEmpty { context.refreshToken = refresh }
+        } else {
+            OttaiRegistry.saveAccessToken(access)
+            if !refresh.isEmpty { OttaiRegistry.saveRefreshToken(refresh) }
+            if !secret.isEmpty { OttaiRegistry.saveGlucoseSecretKey(secret) }
+        }
+        return preparationIsAuthorized()
     }
 
     // MARK: - account
@@ -45,7 +136,10 @@ enum OttaiSyaiClient {
     /// GET user/apiToken, then POST user/mail/login. Saves the session.
     static func login(email: String, password: String) -> OttaiCloudClient.LoginResult? {
         gate.lock(); defer { gate.unlock() }
-        clearSession()
+        guard preparationIsAuthorized() else { return nil }
+        if let context = preparationContext {
+            guard email == context.expected.login else { return fail("Syai preparation login changed") }
+        } else { clearSession() }
         let ts = timestamp()
         guard let tokenResp = call("GET", path: "user/apiToken", body: ["signature": md5(appName + deviceId + ts + signKey)],
                                    headers: ["timestamp": ts], authed: false) else { return nil }
@@ -69,12 +163,19 @@ enum OttaiSyaiClient {
         let refresh = str(jwt, "refreshToken")
         guard !access.isEmpty, !refresh.isEmpty else { return fail("no tokens in the login answer") }
 
-        OttaiRegistry.saveApiBase(base)
-        OttaiRegistry.saveSessionProfile(.watch)
-        OttaiRegistry.saveAccessToken(access)
-        OttaiRegistry.saveRefreshToken(refresh)
-        OttaiRegistry.saveGlucoseSecretKey(str(data, "glucoseSecretKey"))
-        OttaiRegistry.saveUserId(str(data, "userId").isEmpty ? userId : str(data, "userId"))
+        guard preparationIsAuthorized() else { return nil }
+        if let context = preparationContext {
+            let responseUser = str(data, "userId").isEmpty ? (jwtPayload(access)?["sub"] as? String ?? "") : str(data, "userId")
+            guard responseUser == context.expected.userId else { return fail("Syai renewed login belongs to another account") }
+            guard saveRenewedSession(access: access, refresh: refresh, secret: str(data, "glucoseSecretKey")) else { return nil }
+        } else {
+            OttaiRegistry.saveApiBase(base)
+            OttaiRegistry.saveSessionProfile(.watch)
+            OttaiRegistry.saveAccessToken(access)
+            OttaiRegistry.saveRefreshToken(refresh)
+            OttaiRegistry.saveGlucoseSecretKey(str(data, "glucoseSecretKey"))
+            OttaiRegistry.saveUserId(str(data, "userId").isEmpty ? userId : str(data, "userId"))
+        }
         Keychain.savePassword(password)
         signedInElsewhere = false
         return OttaiCloudClient.LoginResult(userId: OttaiRegistry.loadUserId(), accessToken: access, glucoseSecretKey: str(data, "glucoseSecretKey"))
@@ -135,6 +236,20 @@ enum OttaiSyaiClient {
         authed("PUT", path: "deviceBind/unBindDevice", body: ["mac": mac, "deviceType": "cgm", "unbindType": unbindType])
     }
 
+    /// Snapshot the failure under this client's session lock, independently of the legacy global error.
+    static func getBindDeviceResult() -> OttaiCloudClient.RequestResult {
+        gate.lock(); defer { gate.unlock() }
+        operationFailure = nil
+        let body = getBindDevice()
+        return .init(body: body, failure: operationFailure)
+    }
+
+    private static var operationFailure: OttaiCloudClient.CloudFailure?
+    private static func recordFailure(_ failure: OttaiCloudClient.CloudFailure?) {
+        operationFailure = failure
+        OttaiCloudClient.lastFailure = failure
+    }
+
     static func getBindDevice() -> [String: Any]? {
         authed("GET", path: "deviceBind/getBindDevice", body: [:])
     }
@@ -165,10 +280,14 @@ enum OttaiSyaiClient {
     private static func authed(_ method: String, path: String, body: [String: Any], headers: [String: String] = [:],
                                productModel: Bool = false, absolute: Bool = false) -> [String: Any]? {
         gate.lock(); defer { gate.unlock() }
-        guard !OttaiRegistry.loadRefreshToken().isEmpty else { return fail("not signed in to Syai") }
+        guard preparationIsAuthorized() else { return nil }
+        guard !sessionRefreshToken.isEmpty else { return fail("not signed in to Syai") }
         if !accessTokenValid(), !renewSession() { return nil }
+        guard preparationIsAuthorized() else { return nil }
         let reply = send(method, path: path, body: body, headers: headers, productModel: productModel, authed: true, absolute: absolute)
+        guard preparationIsAuthorized() else { return nil }
         if reply.isAuthError, renewSession() {
+            guard preparationIsAuthorized() else { return nil }
             return finish(send(method, path: path, body: body, headers: headers, productModel: productModel, authed: true, absolute: absolute))
         }
         return finish(reply)
@@ -179,28 +298,25 @@ enum OttaiSyaiClient {
     }
 
     private static func accessTokenValid() -> Bool {
-        guard let exp = (jwtPayload(OttaiRegistry.loadAccessToken())?["exp"] as? NSNumber)?.doubleValue else { return false }
+        guard let exp = (jwtPayload(sessionAccessToken)?["exp"] as? NSNumber)?.doubleValue else { return false }
         return exp - Date().timeIntervalSince1970 > 60
     }
 
     /// Refresh the tokens, or sign in again with the saved password.
     private static func renewSession() -> Bool {
-        if signedInElsewhere { return false }
-        var headers = ["customerId": userId, "refreshToken": OttaiRegistry.loadRefreshToken()]
-        if !OttaiRegistry.loadAccessToken().isEmpty { headers["accessToken"] = OttaiRegistry.loadAccessToken() }
+        guard preparationIsAuthorized(), !signedInElsewhere else { return false }
+        var headers = ["customerId": userId, "refreshToken": sessionRefreshToken]
+        if !sessionAccessToken.isEmpty { headers["accessToken"] = sessionAccessToken }
         if let resp = finish(send("POST", path: "jwt/refreshToken", body: [:], headers: headers, productModel: false, authed: true, absolute: false)) {
             let data = resp["data"] as? [String: Any]
             let jwt = (data?["jwtToken"] as? [String: Any]) ?? data
             let access = str(jwt, "accessToken")
             if !access.isEmpty {
-                OttaiRegistry.saveAccessToken(access)
-                if !str(jwt, "refreshToken").isEmpty { OttaiRegistry.saveRefreshToken(str(jwt, "refreshToken")) }
-                if !str(data, "glucoseSecretKey").isEmpty { OttaiRegistry.saveGlucoseSecretKey(str(data, "glucoseSecretKey")) }
-                return true
+                return saveRenewedSession(access: access, refresh: str(jwt, "refreshToken"), secret: str(data, "glucoseSecretKey"))
             }
         }
-        if signedInElsewhere { return false }
-        let email = OttaiRegistry.loadAccountLogin()
+        guard preparationIsAuthorized(), !signedInElsewhere else { return false }
+        let email = preparationContext?.expected.login ?? OttaiRegistry.loadAccountLogin()
         guard !email.isEmpty, let password = Keychain.loadPassword() else { return false }
         return login(email: email, password: password) != nil
     }
@@ -221,6 +337,7 @@ enum OttaiSyaiClient {
 
     /// POST security/exchangeKey: P-256 ECDH, then HKDF-SHA256 gives the GCM and HMAC keys.
     private static func openChannel() -> Channel? {
+        guard preparationIsAuthorized() else { return nil }
         if let c = channel, c.deviceId == deviceId, c.expireTime > nowMs() { return c }
         let id = deviceId
         let priv = P256.KeyAgreement.PrivateKey()
@@ -238,6 +355,7 @@ enum OttaiSyaiClient {
         req.setValue("application/json", forHTTPHeaderField: "content-type")
         baseHeaders(&req, productModel: false)
         let (data, status, error) = http(req)
+        guard preparationIsAuthorized() else { return nil }
         if let error = error { return fail("network: \(error.localizedDescription)") }
         guard (200 ... 299).contains(status),
               let root = data.flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) else {
@@ -276,6 +394,7 @@ enum OttaiSyaiClient {
     /// Seals the body: GET puts cipherParam* in the query, POST/PUT cipherBody* in the body.
     private static func send(_ method: String, path: String, body: [String: Any], headers: [String: String],
                              productModel: Bool, authed: Bool, absolute: Bool) -> Reply {
+        guard preparationIsAuthorized() else { return Reply(status: -1, json: nil, error: "Syai preparation account or sensor changed") }
         guard let c = openChannel() else { return Reply(status: -1, json: nil, error: OttaiCloudClient.lastError) }
         guard let plain = try? JSONSerialization.data(withJSONObject: body),
               let sealed = try? AES.GCM.seal(plain, using: c.gcmKey, nonce: AES.GCM.Nonce(), authenticating: c.aad) else {
@@ -309,7 +428,7 @@ enum OttaiSyaiClient {
         req.setValue(String(timeNow), forHTTPHeaderField: "cipherTimeNow")
         req.setValue(c.deviceId, forHTTPHeaderField: "cipherUserId")
         baseHeaders(&req, productModel: productModel)
-        let token = OttaiRegistry.loadAccessToken()
+        let token = sessionAccessToken
         if authed, !token.isEmpty {
             req.setValue(token, forHTTPHeaderField: "Authorization")
             req.setValue(userId, forHTTPHeaderField: "customerId")
@@ -317,6 +436,7 @@ enum OttaiSyaiClient {
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
         let (data, status, error) = http(req)
+        guard preparationIsAuthorized() else { return Reply(status: -1, json: nil, error: "Syai preparation account or sensor changed") }
         if let error = error { return Reply(status: status, json: nil, error: "network: \(error.localizedDescription)") }
         guard let data = data, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return Reply(status: status, json: nil, error: nil)
@@ -337,7 +457,7 @@ enum OttaiSyaiClient {
     /// Sets OttaiCloudClient.lastFailure the same way the plain client does.
     private static func finish(_ r: Reply) -> [String: Any]? {
         if let error = r.error {
-            OttaiCloudClient.lastFailure = OttaiCloudClient.CloudFailure(text: error)
+            recordFailure(OttaiCloudClient.CloudFailure(text: error))
             return nil
         }
         let code = r.code
@@ -345,10 +465,10 @@ enum OttaiSyaiClient {
         let ok = code.isEmpty || code == "200" || code.caseInsensitiveCompare("OK") == .orderedSame || code.caseInsensitiveCompare("SUCCESS") == .orderedSame
         if !(200 ... 299).contains(r.status) || !ok {
             let msg = [anyToString(r.json?["message"]), anyToString(r.json?["msg"]), anyToString(r.json?["detailMessage"])].first { !$0.isEmpty } ?? ""
-            OttaiCloudClient.lastFailure = OttaiCloudClient.CloudFailure(text: "http=\(r.status) biz=\(code) \(msg.prefix(120))".trimmingCharacters(in: .whitespaces), code: code)
+            recordFailure(OttaiCloudClient.CloudFailure(text: "http=\(r.status) biz=\(code) \(msg.prefix(120))".trimmingCharacters(in: .whitespaces), code: code, httpStatus: r.status))
             return nil
         }
-        OttaiCloudClient.lastFailure = nil
+        recordFailure(nil)
         return r.json ?? [:]
     }
 
@@ -377,6 +497,7 @@ enum OttaiSyaiClient {
     }
 
     private static func http(_ req: URLRequest) -> (Data?, Int, Error?) {
+        guard preparationIsAuthorized() else { return (nil, -1, URLError(.cancelled)) }
         var req = req
         req.timeoutInterval = timeout
         let sem = DispatchSemaphore(value: 0)
@@ -392,7 +513,7 @@ enum OttaiSyaiClient {
     // MARK: - helpers
 
     private static func fail<T>(_ text: String) -> T? {
-        OttaiCloudClient.lastFailure = OttaiCloudClient.CloudFailure(text: text)
+        recordFailure(OttaiCloudClient.CloudFailure(text: text))
         return nil
     }
 
@@ -464,138 +585,5 @@ enum OttaiSyaiClient {
             guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
             return String(data: data, encoding: .utf8)
         }
-    }
-}
-
-/// Encrypt mobile requests for China and Global accounts.
-/// Each request gets its own keys.
-enum OttaiRegionalTransport {
-    struct Route {
-        let base: String
-        let path: String
-        let query: [String: String]
-        let china: Bool
-    }
-    static func route(_ url: String, headers: [String: String]) -> Route? {
-        guard let u = URLComponents(string: url), let host = u.host, u.scheme == "https", u.port == nil,
-              u.user == nil, u.password == nil, u.fragment == nil,
-              u.path.hasPrefix("/cgm/app/server/"), !u.path.contains("..") else { return nil }
-        let china = host == "api.ottai.com" && headers["appName"] == "ottai" && headers["packageName"] == "com.ottai.tag"
-        guard china || host == "seas.ottai.com" else { return nil }
-        let query = Dictionary((u.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, last in last })
-        return Route(base: "https://\(host)/cgm/security/app/server",
-                     path: String(u.path.dropFirst("/cgm/app/server".count)), query: query, china: china)
-    }
-    enum Failure: Error { case protocolError }
-    typealias Reply = (status: Int, json: [String: Any])
-    typealias Send = (String, String, String?, [String: String]) throws -> Reply
-    static func request(_ method: String, route: Route, body: String?, headers: [String: String], send: Send) throws -> Reply {
-        guard let identity = headers["deviceId"], !identity.isEmpty else { throw Failure.protocolError }
-        var common = headers
-        if route.china {
-            common["versionName"] = "1.63.0"
-            common["versionCode"] = "264122"
-        } else {
-            common["versionCode"] = "10000000"
-            common["webDeviceId"] = identity
-        }
-        common["Content-Type"] = "application/json;charset=UTF-8"
-        let privateKey = P256.KeyAgreement.PrivateKey()
-        let raw = privateKey.publicKey.rawRepresentation
-        let x = raw.prefix(32).base64EncodedString()
-        let y = raw.suffix(32).base64EncodedString()
-        var offset: Int64 = 0
-        func now() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) + offset }
-        var exchange: Reply = (-1, [:])
-        for attempt in 0..<2 {
-            let ts = now()
-            let payload: [String: Any] = [
-                "clientPubKeyX": x, "clientPubKeyY": y, "clientTimestamp": ts,
-                "clientSignature": sha(identity + x + y + String(ts)),
-            ]
-            exchange = try send("POST", route.base + "/security/exchangeKey", json(payload), common)
-            if attempt == 0, string(exchange.json, "code") == "CLIENT_CLOCK_OFFSET",
-               let serverNow = Int64(string(exchange.json, "currentTime")), serverNow > 0 {
-                offset = serverNow - now()
-            } else {
-                break
-            }
-        }
-        guard success(exchange) else { return exchange }
-        guard let data = exchange.json["data"] as? [String: Any] else { throw Failure.protocolError }
-        let sx = string(data, "serverPubKeyX")
-        let sy = string(data, "serverPubKeyY")
-        let timestamp = string(data, "serverTimestamp")
-        guard sha(identity + sx + sy + timestamp) == string(data, "serverSignature").lowercased() else {
-            throw Failure.protocolError
-        }
-        let id = string(data, "secretId")
-        let expiry = string(data, "expireTime")
-        guard !id.isEmpty, id.count <= 256, let expires = Int64(expiry), expires > now() else { throw Failure.protocolError }
-        let publicKey = try P256.KeyAgreement.PublicKey(rawRepresentation: bytes(data, "serverPubKeyX") + bytes(data, "serverPubKeyY"))
-        let shared = try privateKey.sharedSecretFromKeyAgreement(with: publicKey)
-        let derived = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: shared.withUnsafeBytes { Data($0) }),
-            salt: Data(id.utf8), info: Data("\(identity)#\(expiry)#\(id)".utf8), outputByteCount: 64
-        ).withUnsafeBytes { Data($0) }
-        let aes = SymmetricKey(data: derived.prefix(32))
-        let signing = SymmetricKey(data: derived.suffix(32))
-        let aad = Data("\(identity)|\(id)".utf8)
-        func open(_ object: [String: Any], text: String, nonce: String, tag: String) throws -> Data {
-            let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: bytes(object, nonce)),
-                                           ciphertext: bytes(object, text), tag: bytes(object, tag))
-            return try AES.GCM.open(box, using: aes, authenticating: aad)
-        }
-        guard try open(data, text: "ciphertext", nonce: "iv", tag: "authTag") == Data((sx + sy).utf8) else { throw Failure.protocolError }
-        let time = now()
-        let nonceID = String(((time - 1_288_834_974_657) << 22) | 4096)
-        common["cipherSecretId"] = id
-        common["cipherSeq"] = "1"
-        common["cipherTimeNow"] = String(time)
-        common["cipherNonceId"] = nonceID
-        common[route.china ? "cipherUserId" : "webDeviceId"] = identity
-        func envelope(_ plain: String, kind: String) throws -> [String: String] {
-            let sealed = try AES.GCM.seal(Data(plain.utf8), using: aes, authenticating: aad)
-            let text = sealed.ciphertext.base64EncodedString()
-            let signedData = Data((nonceID + "1" + String(time) + text).utf8)
-            let signature = Data(HMAC<SHA256>.authenticationCode(for: signedData, using: signing)).base64EncodedString()
-            return ["cipher\(kind)Text": text, "cipher\(kind)Mac": sealed.tag.base64EncodedString(),
-                    "cipher\(kind)Nonce": Data(sealed.nonce).base64EncodedString(), "cipher\(kind)Signature": signature]
-        }
-        guard var url = URLComponents(string: route.base + route.path) else { throw Failure.protocolError }
-        if !route.query.isEmpty {
-            url.queryItems = try envelope(json(route.query), kind: "Param").map { URLQueryItem(name: $0.key, value: $0.value) }
-        }
-        // Keep Base64 '+' characters intact in the query.
-        guard let target = url.string?.replacingOccurrences(of: "+", with: "%2B") else { throw Failure.protocolError }
-        let encryptedBody = try body.map { try json(envelope($0, kind: "Body")) }
-        let reply = try send(method, target, encryptedBody, common)
-        guard success(reply) else { return reply }
-        guard string(reply.json, "cipherSecretId") == id else { throw Failure.protocolError }
-        let plain = try open(reply.json, text: "cipherText", nonce: "cipherNonce", tag: "cipherMac")
-        guard let result = try JSONSerialization.jsonObject(with: plain) as? [String: Any] else { throw Failure.protocolError }
-        return (reply.status, result)
-    }
-
-    private static func sha(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func json(_ value: [String: Any]) throws -> String {
-        String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
-    }
-
-    private static func string(_ object: [String: Any], _ key: String) -> String {
-        object[key].map { String(describing: $0) } ?? ""
-    }
-
-    private static func bytes(_ object: [String: Any], _ key: String) throws -> Data {
-        guard let data = Data(base64Encoded: string(object, key)) else { throw Failure.protocolError }
-        return data
-    }
-
-    private static func success(_ reply: Reply) -> Bool {
-        let code = string(reply.json, "code")
-        return (200...299).contains(reply.status) && (code.isEmpty || code == "200" || code.uppercased() == "OK")
     }
 }
